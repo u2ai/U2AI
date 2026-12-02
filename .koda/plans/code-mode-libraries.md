@@ -90,9 +90,21 @@
 Проверено: `m.det` → `undefined`, `m.transpose` → функция. Значит, программа зовёт
 `library.call("mlmatrix.determinant", [m])`, а не `m.det()`.
 
-**Важно про `pixelmatch` v8:** принимает только `Uint8Array`/`Uint8ClampedArray`.
-`pngjs` v6 отдаёт `Buffer` — **не подходит** (проверено: `Error: Image data: Uint8Array,
-Uint8ClampedArray or Buffer expected`). `pngjs` v7 даёт `Uint8Array` — подходит.
+**Важно про `pixelmatch` v8:** сигнатура — `pixelmatch(img1, img2, output, width, height, options)`.
+Третий аргумент — **буфер для картинки разницы**, а не число. `pngjs` любой версии
+(v6 и v7) отдаёт `Buffer`, а `Buffer` — это подкласс `Uint8Array`, и pixelmatch его берёт.
+**Проверено:** v6 + v8 работают вместе, `pngjs` v6 обновлять **не нужно** — расхождение
+в версиях было ошибкой в моём пробном тесте, а не в библиотеках.
+
+**Важно про `ml-matrix`:** у экземпляра **нет** методов `det()` и `inverse()` — есть
+`determinant()`, `inverse()`, `solve()`, `SVD` как **отдельные экспорты модуля**.
+Проверено: `m.det` → `undefined`, `m.transpose` → функция. Значит, программа зовёт
+`library.call("mlmatrix.determinant", [m])`, а не `m.det()`.
+
+**Важно про `ml-matrix` и границу:** экземпляр `Matrix` — это объект **с собственным
+прототипом** (`Matrix`), а не plain-объект. Значит, нынешний `plain()` в мосте сделает
+из него **id-хэндл** (`h1`), и программа не прочитает матрицу. Нужен отдельный путь:
+«сырые данные» вместо id.
 
 **Важно про `callMember`:** `ml-matrix.Matrix` — это `class Matrix extends AbstractMatrix`,
 проверка `/^\s*class[\s{]/` срабатывает, `new Matrix([[1,2],[3,4]])` работает через мост.
@@ -231,126 +243,173 @@ worker читает main-mount → пустая строка (не ошибка!
 
 ## Фаза 2 — библиотеки Code Mode
 
-4. [ ] **Реестр библиотек и мост (владелец: `u2ai-subagent`)**
-   - Навыки: koda-coder
-   - Файлы:
-     - `src/shared/code-libraries.js` — расширить `LIBRARY_NAMES` и `LOADERS`:
-       `mlmatrix` (ml-matrix), `glmatrix` (gl-matrix), `math` (точечные stdlib),
-       `pixelmatch`, `png`, `sharp` (где есть), `culori` (где есть).
-       - Мост уже умеет всё нужное: класс → `new`, свойство → значение, байты → base64.
-       - Нужна **проверка**: `ml-matrix` экспортирует функции (`determinant`,
-         `inverse`, `solve`) — они не классы и не объекты; вызов через `library.call`
-         вернёт `plain(value)` — а `plain()` для массива чисел обрезает до 256 элементов.
-         Матрица 3×3 = 9 чисел — влезает. Но `Matrix` (экземпляр) — это **объект с
-         собственным прототипом** → станет id-хэндлом, а не данными. Это проблема:
-         программа не сможет прочитать матрицу. **Нужен отдельный путь** — «сырые данные»
-         вместо id.
-     - `src/shared/code-libraries.js` — новый режим ответа: `plain()` должен уметь
-       разворачивать **собственные** объекты данных (не нативные) в plain-структуру.
-       Проверено: `isPlainObject` уже есть, но `Matrix` — не plain (прототип `AbstractMatrix`).
-       Значит: нужен признак «это данные, а не нативный хэндл».
-   - Проверка: `test/code-libraries.test.js` — матрица приходит данными, а не id;
-     детерминант считается; `pixelmatch` отвечает числом.
+> **Ключевое решение (проверено):** библиотеки делятся на два рода.
+>
+> - **Нативные** (canvas, magick, openvector) — как были: вызов даёт **хэндл** (`h1`),
+>   программа идёт по нему дальше. Правило границы прежнее: ничего хоста не переходит.
+> - **Фасады плоских данных** (math, pixels, colors, formats) — **без хэндлов вообще**.
+>   Матрица входит массивом массивов и выходит массивом массивов; цвет — объектом с
+>   числами; картинка — байтами в base64. Разворачивать ответ нечего, и программа не
+>   может случайно вызвать член модуля.
+>
+> Так решение не зависит от того, какой прототип у объекта: `ml-matrix` даёт `Matrix`
+> с собственным прототипом, и такой объект стал бы **id-хэндлом** — программа не смогла
+> бы прочитать матрицу. Фасад плоских данных эту проблему снимает целиком.
 
-5. [ ] **Математика: своя базовая + точечные stdlib**
+5. [x] **Реестр библиотек и мост (владелец: `u2ai-subagent`)**
    - Навыки: koda-coder
    - Файлы:
-     - `src/shared/code-libraries.js` — библиотека `math`:
-       - **своя** реализация: `mean`, `median`, `stdev`, `variance`, `min`, `max`,
-         `sum`, `clamp`, `lerp`, `deg`, `rad`, `round`, `hypot` — 0 KB зависимостей;
-       - **stdlib-точечные**: `erf`, `erfc`, `gamma`, `gammaln` — из
-         `@stdlib/math-base-special-*` (проверено: 7.2 MB, 31 s, 190 транзитивных);
-       - `stdlib` — **optionalDependency**: пакет без него работает, а `erf`/`gamma`
-         просто не отвечают.
-     - `package.json` каждого пакета — `optionalDependencies` со stdlib-точечными.
-   - **Решение пользователя:** своя базовая статистика **+** точечные stdlib.
-     Точечные stdlib — optional: отсутствие пакета не ломает пакет, а каталог честно
-     говорит, чего нет (как сейчас с `magick`).
-   - Проверка: `test/code-libraries.test.js` — `math.mean([1,2,3])` = 2,
-     `math.median` на чётном и нечётном, `math.stdev` = 1 для [2,4,4,4,5,5,7,9];
-     `math.erf(1)` ≈ 0.8427007929497149 (сверка с stdlib, если он есть).
+     - `src/shared/code-libraries.js` — `LIBRARY_NAMES` (canvas, magick, openvector,
+       math, pixels, colors, formats), `FACADE_LIBRARIES` (фасад → модуль + имена +
+       функции), загрузка фасадов, вызов фасада по имени, каталог с признаком `plain`.
+     - `src/shared/code-libraries.js` — отказ фасада (`ok: false`) propagируется как
+       отказ, а не как значение: программа должна увидеть, что картинки не было.
+   - Проверка: `test/code-libraries-math.test.js` — 13 тестов; `test/code-libraries.test.js`
+     — старые тесты хэндлов переведены на native-библиотеки (у фасада хэндла нет).
 
-6. [ ] **Библиотеки изображений в webdev (resize + сравнение)**
+6. [x] **Математика: своя базовая + точечные stdlib**
    - Навыки: koda-coder
    - Файлы:
-     - `package.json` `u2ai-webdev` — `pixelmatch`, `pngjs` (v7!), `sharp` (resize)
-     - `src/shared/code-libraries.js` — библиотеки `pixelmatch`, `png`, `sharp`.
-   - **Проверено:** `sharp` + `pixelmatch` v8 + `pngjs` v7 вместе ставятся за 3 s / 20.9 MB
-     и работают: `pixelmatch` даёт 64 различающихся пикселя на 8×8, `sharp.resize` даёт 4×4.
-   - Проверка: `test/code-libraries.test.js` — программа сравнивает две картинки и получает
-     число различий и картинку разницы.
+     - `src/shared/code-math.js` — **НОВЫЙ**. Своя статистика: `mean`, `median`,
+       `stdev`, `variance`, `min`, `max`, `sum`, `clamp`, `lerp`, `deg`, `rad`, `round`,
+       `hypot`, `quantile`, `corr`, `linear`. Матрицы через `ml-matrix`:
+       `determinant`, `inverse`, `multiply`, `transpose`, `solve`, `svd`. Векторы через
+       `gl-matrix`: `vec3`, `vec3Transform`, `mat4Identity`. Особые функции stdlib:
+       `erf`, `erfc`, `gamma`, `gammaln` — **optional**, без пакета отвечают `null`.
+   - **Проверено:** `erf(1)` = 0.8427007929497149, `gamma(5)` = 24,
+     `gammaln(5)` = 3.1780538303479458 — совпадает со stdlib до последнего знака.
+   - **Найденная ошибка (исправлена):** `numbersOf` превращал `null` в 0 через
+     `Number(item)`, и среднее по `[1, null, 3]` было бы 4/3 вместо 2. Теперь мусор
+     **не считается за ноль**: в список попадают только настоящие конечные числа.
+   - Проверка: `test/code-libraries-math.test.js` — 13 тестов, все зелёные.
 
-7. [ ] **Библиотеки в decomposer и measurer**
+7. [x] **Библиотеки изображений и цветов**
    - Навыки: koda-coder
    - Файлы:
-     - `package.json` `u2ai-decomposer` — `ml-matrix`, `gl-matrix`, `pixelmatch`, `pngjs`
-     - `package.json` `u2ai-measurer` — то же + `culori` (уже есть)
-     - `src/shared/code-libraries.js` (копии) — те же библиотеки.
-   - Проверка: `npm run check` в каждом пакете; тест: программа в декомпозере считает
-     матрицу, в измерителе — цвет.
+     - `src/shared/code-pixels.js` — **НОВЫЙ**. `compare` (pixelmatch + pngjs),
+       `resize` и `metadata` (sharp), `decode` и `encode` (sharp, сырые RGBA).
+     - `src/shared/code-colors.js` — **НОВЫЙ**. `convert`, `parse`, `format` через
+       `culori`: rgb, hsl, hsv, hwb, lab, lch, oklab, oklch, p3, a98, prophoto.
+   - **Проверено:** две картинки 8×8 — 0 и 64 различающихся пикселя; resize 16×16 → 8×8;
+     `#ff0000` → oklch `l = 0.6279553639214311`, `h = 29.233880279627854`.
+   - **Найденная ошибка (исправлена):** `pixelmatch` v8 — ESM с default-экспортом,
+     и `import('pixelmatch')` даёт модуль, а не функцию. Теперь берётся `default`.
+   - Проверка: `test/code-libraries-pixels.test.js` — 10 тестов, все зелёные.
 
-8. [ ] **Заметка для модели: что появилось**
+8. [x] **Форматы как библиотека Code Mode**
    - Навыки: koda-coder
    - Файлы:
-     - `src/agent/code-mode.js` — `codeModeInstruction` дополняется разделом про новые
-       библиотеки (коротко: имена и что они делают).
-     - `src/agent/tool-specs.js` — описание инструмента `code_mode` упоминает их.
+     - `src/shared/code-formats.js` — **НОВЫЙ**. Тонкая кожа над `shared/formats.js`:
+       `parse`, `encode`, `detect`, `best`, `shape`. Ответ **разворачивается**: программе
+       нужен сам разобранный текст, а не обёртка «разобралось».
+     - Форматы дома: JSON, JSON5, JSON6, JSOX, TOON, YAML.
+   - Проверка: программа в песочнице разбирает JSON, YAML и TOON и пишет JSON5.
+
+9. [x] **Заметка для модели: что появилось**
+   - Навыки: koda-coder
+   - Файлы:
+     - `src/agent/code-mode.js` — `codeModeInstruction` дополнена разделом про
+       **фасады плоских данных**: `math`, `pixels`, `colors`, `formats`, с примерами.
    - Проверка: `test/code-mode.test.js` — заметка содержит имена новых библиотек.
 
-**Коммит 2:** `code mode: the libraries of the house — matrix, math, pixels and formats`
+10. [x] **Зависимости и синхронизация по дому**
+    - Навыки: koda-coder
+    - Файлы:
+      - `package.json` всех шести пакетов — `ml-matrix`, `gl-matrix`, `pixelmatch`,
+        `pngjs`, `sharp`, `culori` в `dependencies`; четыре пакета stdlib — в
+        `optionalDependencies`.
+      - `scripts/sync-code-mode.mjs` — в `MODULES` добавлены `code-math.js`,
+        `code-pixels.js`, `code-colors.js`, `code-formats.js`.
+    - Проверка: `npm run sync:code-mode` — идемпотентен; `check-syntax` во всех
+      пакетах — 318/318, 168/168, 145/145, 201/201, 154/154; тесты домов —
+      2786 прошли, 0 провалов.
+
+**Коммит 2:** `code mode: the libraries of the house — math, pixels, colors and formats`
 
 ---
 
-## Фаза 3 — парсеры и кодировщики форматов
 
-9. [ ] **Форматы как библиотека Code Mode**
-   - Навыки: koda-coder
-   - Файлы:
-     - `src/shared/code-libraries.js` — библиотека `formats`: `parse`, `encode`,
-       `detect` — через уже существующий `shared/formats.js` (владелец — `u2ai-webdev`).
-     - Нужна проверка: `formats.js` **не** в `u2ai-subagent`? Проверено: `formats.js`
-       есть **везде**, включая `u2ai-subagent`. Значит, `u2ai-subagent` может его импортировать.
-   - Форматы дома: `json`, `json5`, `json6`, `jsox`, `toon`, `yaml` (все шесть).
-   - Проверка: `test/code-libraries.test.js` — программа разбирает TOON и пишет JSON5.
-
-**Коммит 3:** `code mode: the formats of the house inside the sandbox`
-
----
 
 ## Фаза 4 — VFS
 
-10. [ ] **Фасад VFS в песочнице**
-    - Навыки: koda-coder
-    - Файлы:
-      - `src/shared/code-mode.js` — новый глобал realm `vfs`: `readFile`, `writeFile`,
-        `readdir`, `stat`, `mkdir`, `exists` — **внутри воркера** (VFS по-поточный!).
-        Флаг `--experimental-vfs` добавляется в `execArgv` воркера.
-        Fallback: если `node:vfs` недоступен — `vfs` = `null`, программа видит честный
-        «VFS is not available here».
-      - `src/shared/code-mode.js` — `createCodeModeSpec` получает `vfs: boolean`.
-    - **Важно:** монтирование — в воркере; пути программы — POSIX-стиль, абсолютные.
-      Точка монтирования — `\\.\nul\vfs\<n>` на Windows.
-    - Проверка: `test/code-mode.test.js` — программа пишет и читает файл через `vfs`.
+> **Что выяснено при реализации (проверено на Node 26.13.1) — четыре вещи, и три из
+> них противоречат ожиданию:**
+>
+> 1. **Модуль экспериментальный.** `node:vfs` есть только с флагом `--experimental-vfs`.
+> 2. **Монтирование — по-поточное.** Точка монтирования в родителе **не видна** в
+>    воркере: путь один и тот же (`\\.\nul\vfs\1`), а мир разный. Значит, VFS живёт
+>    **в воркере песочницы**, а не в родителе.
+> 3. **После монтирования экземпляр VFS перестаёт работать.** `instance.readdirSync('/')`
+>    после `mount()` отвечает `ENOENT`: путь `/` теперь принадлежит смонтированному слою.
+>    **Все операции идут через точку монтирования** — `node:fs` под ней.
+> 4. **`node:fs` под точкой монтирования требует `Buffer`,** а не `Uint8Array`:
+>    `Uint8Array` → «data.copy is not a function».
 
-11. [ ] **VFS в скриптах запуска — включён по умолчанию**
+10. [x] **Фасад VFS в песочнице**
     - Навыки: koda-coder
     - Файлы:
-      - `bin/*.sh` — `exec node --experimental-vfs "$dir/....js" "$@"`
-      - `bin/*.cmd` — `"%NODE_EXE%" --experimental-vfs "%~dp0....js" %*`
-      - `bin/*.ps1` — `& node --experimental-vfs $ai @args`
-      - То же в корне `bin/` (`ai.sh`, `ai.cmd`, `ai.ps1`).
-    - **Проверено:** `--experimental-vfs` наследуется воркером; флаг безопасен
-      (Node 26.13.1 работает; в Node < 26.4 — `bad option`, поэтому нужен fallback).
-    - Fallback: если Node старый и не знает флага — `NODE_OPTIONS` или проверка версии.
-      Проверено: `NODE_OPTIONS="--experimental-vfs"` работает.
-    - Проверка: `bin/ai-webdev.sh --help` на Windows через `bash`; `node --check` скриптов.
+      - `src/shared/code-vfs.js` — **НОВЫЙ**. `createVfs`, `vfsAvailable`, `vfsPath`,
+        `vfsTarget`, `vfsReadBytes`, `vfsWriteBytes`, `vfsReaddir`, `vfsStat`.
+      - `src/shared/code-mode.js` — глобал realm `vfs`: `available`, `mountPoint`,
+        `root`, `readFile`, `writeFile`, `appendFile`, `readdir`, `mkdir`, `rmdir`,
+        `unlink`, `rename`, `copyFile`, `stat`, `exists`, `realpath`, `access`, `rm`,
+        `truncate`. Без флага `vfs.available` — `false`, и `vfs.reason` говорит почему.
+      - `src/shared/code-mode.js` — `createCodeModeSpec` получает поле `vfs`.
+    - Проверка: `test/code-vfs.test.js` — 7 тестов, все зелёные. Программа пишет и
+      читает файл, `readdir` даёт имена, `stat` — состояние.
 
-12. [ ] **VFS — опционально для Node, включён по умолчанию в скриптах**
+11. [x] **Флаг VFS в воркере — через `NODE_OPTIONS`, а не через `execArgv`**
     - Навыки: koda-coder
     - Файлы:
-      - `src/config/defaults.js` — `limits.codeModeVfs: true` (можно выключить).
-      - `src/config/validate.js` / `env.js` — `AI_CODE_MODE_VFS=0` выключает.
-    - Проверка: тест на дефолт и на выключение флагом.
+      - `src/shared/code-mode.js` — `startCodeModeWorker` добавляет флаг в
+        `NODE_OPTIONS` окружения воркера.
+    - **Почему не `execArgv`:** когда `execArgv` задан явно, Node **отвергает свои
+      собственные флаги** — `ERR_WORKER_INVALID_EXEC_ARGV` на `--use-largepages`,
+      `--v8-pool-size`, `--node-snapshot` и прочих. Проверено: воркер принимает только
+      пустой список или `--experimental-vfs`. `NODE_OPTIONS` идёт через окружение, и
+      Node разбирает его сам.
+
+12. [x] **Текст — отдельно от байтов**
+    - Навыки: koda-coder
+    - Файлы:
+      - `src/shared/code-mode.js` — у `fs` и у `vfs` появились `writeText` и `readText`.
+    - **Почему:** `Uint8Array.from('привет')` даёт **коды символов**, а не UTF-8. Файл,
+      записанный текстом, читался бы иначе, чем записан. `node:fs` пишет строку в
+      UTF-8 — и теперь дом делает то же.
+    - **Побочный плюс:** `fs.readdir` и `vfs.readdir` теперь дают **имена**, а не
+      состояния — как у `node:fs`.
+
+13. [x] **VFS в скриптах запуска — включён по умолчанию**
+    - Навыки: koda-coder
+    - Файлы:
+      - `scripts/sync-launchers.mjs` — **НОВЫЙ**. Пишет все 15 запускалок домов
+        (5 пакетов × `.sh`, `.cmd`, `.ps1`).
+      - `bin/ai-*.sh`, `bin/ai-*.cmd`, `bin/ai-*.ps1` — все 15 файлов.
+    - **Флаг незнаком на старом Node.js, и он fatal:** `--experimental-nonexistent-flag
+      is not allowed in NODE_OPTIONS`. Поэтому каждый запускчик **спрашивает версию
+      Node.js** и ставит флаг только там, где он есть (26.4+).
+    - Проверка: `.sh`, `.cmd` и `.ps1` — каждый даёт `NODE_OPTIONS = "--experimental-vfs"`
+      и `node:vfs` отвечает `yes`.
+    - **Найденная ошибка (исправлена):** в `.cmd` переменная `NODE_OPTIONS` умирала на
+      `endlocal`. Теперь `endlocal` — **после** запуска, а код выхода сохраняется.
+
+14. [x] **Выключатель VFS в конфиге**
+    - Навыки: koda-coder
+    - Файлы:
+      - `src/config/defaults.js` — `tools.code_mode_vfs: true` (булево живёт в `tools`,
+        потому что `limits` принимает только положительные целые — **проверено**),
+        `limits.codeModeAttempts: 3`.
+      - `src/agent/tools.js` — `useVfs: config?.tools?.code_mode_vfs !== false`.
+    - Проверка: `test/code-vfs.test.js` в webdev — 3 теста, все зелёные.
+
+15. [x] **Страховка от обратных кавычек в скрипте realm**
+    - Навыки: koda-coder
+    - Файлы:
+      - `src/shared/code-mode.js` — проверка при загрузке модуля: в скрипте realm не
+        должно быть ни одной обратной кавычки.
+    - **Почему:** скрипт realm — это шаблонный литерал, и обратная кавычка в комментарии
+      **закрывает его**. Модуль дома перестаёт разбираться — тихо, при первом же
+      `node --check`. Это случилось дважды за работу, и теперь ошибка видна сразу.
 
 **Коммит 4:** `code mode: the virtual file system of the sandbox`
 
@@ -358,14 +417,14 @@ worker читает main-mount → пустая строка (не ошибка!
 
 ## Фаза 5 — карта, прогресс и итог
 
-13. [ ] **Карта работы — этот файл и `.ai/` дома**
+16. [ ] **Карта работы — этот файл и `.ai/` дома**
     - Навыки: koda-coder
     - Файлы:
       - `.koda/plans/code-mode-libraries.md` — этот файл; отмечать `[x]`.
       - `submodules/*/README.md` — раздел «Code Mode» дополняется новыми библиотеками.
     - Проверка: README каждого пакета упоминает новые возможности.
 
-14. [ ] **Полный прогон тестов дома**
+17. [ ] **Полный прогон тестов дома**
     - Файлы: тесты `code-mode`, `code-libraries`, `code-cache` в каждом пакете.
     - Проверка: `npm test` в `u2ai-subagent`, `u2ai-webdev`, `u2ai-decomposer`,
       `u2ai-measurer`, `u2ai-images`, `u2ai-server` — зелёные.
@@ -394,4 +453,5 @@ worker читает main-mount → пустая строка (не ошибка!
    инструмента** (вариант B). Родитель делает узкий запрос к модели и повторяет запуск.
 2. **Математика:** своя базовая статистика **+** точечные пакеты stdlib для `erf`/`gamma`.
 3. **`ml-matrix` и `gl-matrix`:** оставить **оба** — разные роли.
-4. **`pngjs`:** обновить **v6 → v7** во всех пакетах (нужно для `pixelmatch` v8).
+4. **`pngjs`:** обновлять **v6 → v7** — **не нужно**: `Buffer` от `pngjs` v6 pixelmatch
+   v8 берёт нормально (проверено; расхождение было ошибкой в пробном тесте).
