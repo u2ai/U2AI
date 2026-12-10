@@ -18,8 +18,8 @@
     "access": "public"
   },
   "scripts": {
-    "start": "node bin/ai.js",
-    "test": "node --test --test-timeout=60000 \"test/*.test.js\""
+    "start": "cross-env TEMP=R:\\Temp TMP=R:\\Temp node bin/ai.js",
+    "test": "cross-env TEMP=R:\\Temp TMP=R:\\Temp node --test --test-timeout=60000 \"test/*.test.js\""
   },
   "files": [
     "bin",
@@ -53,6 +53,7 @@
   },
   "devDependencies": {
     "@netresearch/agent-skill-coordinator": "^0.2.0",
-    "@netresearch/file-search-skill": "github:netresearch/file-search-skill"
+    "@netresearch/file-search-skill": "github:netresearch/file-search-skill",
+    "cross-env": "^10.1.0"
   }
 }

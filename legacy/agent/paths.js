@@ -2,7 +2,7 @@
  * @file src/agent/paths.js
  * @module agent/paths
  * @purpose Keep model paths inside the working directory and reject secrets, symlink escapes, and noisy trees.
- * @depends node:path, node:fs/promises
+ * @depends node:path, node:fs/promises, core/realpath
  * @usedBy agent/fs-tools, agent/map, agent/tools, agent/desktop
  * @exports NOISY_DIRS, isProtectedFileName, isForbiddenDirName, toPosix, isInside, resolveInside
  * @ai.tags paths, sandbox
@@ -11,7 +11,8 @@
  */
 
 import path from 'node:path';
-import { realpath, lstat } from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
+import { resolveRealPath } from '../core/realpath.js';
 
 /** Names that are never readable or writable by the model (secrets, keys). */
 const PROTECTED_FILES = /^(?:\.env(?:\..*)?|\.npmrc|\.netrc|\.pypirc|credentials(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\..*)?|.*\.(?:pem|key|p12|pfx|jks|keystore))$/i;
@@ -95,8 +96,8 @@ export async function resolveInside(root, relative, { forWrite = false, allowRoo
     for (;;) {
         const stat = await lstat(probe).catch(() => null);
         if (stat) {
-            const real = await realpath(probe).catch(() => probe);
-            const realRoot = await realpath(root).catch(() => root);
+            const real = await resolveRealPath(probe).catch(() => probe);
+            const realRoot = await resolveRealPath(root).catch(() => root);
             if (!isInside(realRoot, real)) throw new Error(`Путь через символическую ссылку выходит за рабочий каталог: ${rel}`);
             break;
         }
